@@ -5,25 +5,23 @@ from skimage.color import rgb2yiq, yiq2rgb
 from skimage.transform import pyramid_gaussian, resize
 from sklearn.neighbors import NearestNeighbors
 
+try:
+    import faiss
+
+    _HAS_FAISS = True
+except ImportError:
+    _HAS_FAISS = False
+
 
 def build_gaussian_pyramid(image: np.ndarray, levels: int) -> list[np.ndarray]:
     pyr = list(
         pyramid_gaussian(image, max_layer=levels - 1, downscale=2, channel_axis=-1)
     )
-    # See https://scikit-image.org/docs/0.25.x/auto_examples/transform/plot_pyramid.html for details of pyramid_gaussian.
     pyr = pyr[::-1]
     return [np.atleast_3d(p).astype(np.float32) for p in pyr]
 
 
 def build_laplacian_pyramid(pyr: list[np.ndarray]) -> list[np.ndarray]:
-    """
-    Builds a Laplacian pyramid from a Gaussian pyramid (ordered coarse -> fine,
-    matching the output of build_gaussian_pyramid).
-
-    L[l] = G[l] - upsample(G[l-1]) for l >= 1.
-    L[0] (the coarsest level) is set to zeros: no coarser level exists to
-    subtract, and using G[0] itself would just duplicate the Gaussian feature.
-    """
     lap = [np.zeros_like(pyr[0])]
     for l in range(1, len(pyr)):
         h, w, c = pyr[l].shape
@@ -37,57 +35,35 @@ def build_laplacian_pyramid(pyr: list[np.ndarray]) -> list[np.ndarray]:
 def luminance_remap(
     A_lum: np.ndarray, Ap_lum: np.ndarray, B_lum: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Remaps the luminance of A and Ap to match the mean and standard deviation of B.
-    """
     muA, sigmaA = A_lum.mean(), A_lum.std()
     muB, sigmaB = B_lum.mean(), B_lum.std()
     scale = sigmaB / sigmaA
-    A_out = (A_lum - muA) * scale + muB
-    Ap_out = (Ap_lum - muA) * scale + muB
-    return A_out, Ap_out
+    return (A_lum - muA) * scale + muB, (Ap_lum - muA) * scale + muB
 
 
 def extract_neighborhoods(
-    image: np.ndarray, size: int, casual: bool = False
+    image: np.ndarray, size: int, casual: bool = False, pad_mode: str = "reflect"
 ) -> np.ndarray:
-    """
-    Extracts neighborhoods of a given size from an image.
-
-    Parameters
-    ----------
-    image : np.ndarray
-        Input image of shape (H, W, C).
-    size : int
-        Size of the neighborhood (must be odd).
-    casual : bool, optional
-        If True, only consider the upper-left part of the neighborhood (for causal processing).
-        This is used for Bp in the image analogies algorithm. Default is False.
-
-    Returns
-    -------
-    np.ndarray
-        An array of shape (H, W, size * size * C) containing the extracted neighborhoods for each pixel in the image.
-    """
-
     H, W, C = image.shape
     pad = size // 2
-    padded_image = np.pad(image, ((pad, pad), (pad, pad), (0, 0)), mode="reflect")
-    patches = np.zeros((H, W, size * size * C), dtype=np.float32)
-    for dy in range(size):
-        for dx in range(size):
-            patches[:, :, (dy * size + dx) * C : (dy * size + dx + 1) * C] = (
-                padded_image[dy : dy + H, dx : dx + W, :]
-            )
+    padded = np.pad(image, ((pad, pad), (pad, pad), (0, 0)), mode=pad_mode)
+    s = padded.strides
+    patches = (
+        np.lib.stride_tricks.as_strided(
+            padded,
+            shape=(H, W, size, size, C),
+            strides=(s[0], s[1], s[0], s[1], s[2]),
+        )
+        .reshape(H, W, size * size * C)
+        .copy()
+        .astype(np.float32)
+    )
 
     if casual:
-        mask = np.ones((size, size), dtype=np.float32)
         center = size * size // 2
-        flat = mask.reshape(-1)
-        flat[center:] = 0.0
-        mask = flat.reshape(size, size)
-        w = np.repeat(mask.reshape(-1), C)
-        patches *= w[None, None, :]
+        mask = np.ones(size * size, dtype=np.float32)
+        mask[center:] = 0.0
+        patches *= np.repeat(mask, C)[None, None, :]
 
     return patches
 
@@ -103,19 +79,10 @@ def build_feature_vectors(
     fine_lap: np.ndarray | None = None,
     lap_weight: float = 0.0,
 ):
-    """
-    Concatenates fine A, fine Ap, coarse A, and coarse Ap neighborhoods into a single feature vector for each pixel, corresponding to F(p) in the paper.
-
-    If fine_lap is given, its neighborhoods (Laplacian pyramid coefficients of
-    the unfiltered image at the current level) are appended with weight
-    lap_weight. The same lap_weight MUST be used on the target side.
-    """
-
     def w(size, C):
         return 1.0 / np.sqrt(size * size * C)
 
     C = fine_unfiltered.shape[-1]
-
     parts = [extract_neighborhoods(fine_unfiltered, fine_size) * w(fine_size, C)]
 
     if fine_filtered is not None:
@@ -128,7 +95,6 @@ def build_feature_vectors(
         H, W = fine_filtered.shape[:2]
         cu = extract_neighborhoods(coarse_unfiltered, coarse_size) * w(coarse_size, C)
         parts.append(_upsample_index(cu, H, W))
-
         if coarse_filtered is not None:
             cf = extract_neighborhoods(coarse_filtered, coarse_size) * w(coarse_size, C)
             parts.append(_upsample_index(cf, H, W))
@@ -139,26 +105,60 @@ def build_feature_vectors(
         )
 
     feat = np.concatenate(parts, axis=-1)
-    return feat.reshape(
-        -1, feat.shape[-1]
-    )  # Flatten to (H*W, D) for nearest neighbor search.
+    return feat.reshape(-1, feat.shape[-1])
 
 
 def _upsample_index(coarse_patches: np.ndarray, H: int, W: int) -> np.ndarray:
-    """
-    Upsamples the coarse patches to match the size of the fine image by nearest neighbor indexing.
-    """
     ch, cw = coarse_patches.shape[:2]
     ys = (np.arange(H) * ch // H).clip(0, ch - 1)
     xs = (np.arange(W) * cw // W).clip(0, cw - 1)
     return coarse_patches[ys][:, xs]
 
 
-def _per_scale_normalize(feat: np.ndarray) -> np.ndarray:
-    """
-    Normalizes the feature vectors for each pixel to have unit length (L2 normalization)."""
-    norm = np.linalg.norm(feat, axis=-1, keepdims=True) + 1e-8
-    return feat / norm
+def _build_ann(src_feat: np.ndarray):
+    """Build FAISS (preferred) or sklearn ANN index."""
+    src_feat = np.ascontiguousarray(src_feat, dtype=np.float32)
+    if _HAS_FAISS:
+        idx = faiss.IndexFlatL2(src_feat.shape[1])
+        idx.add(src_feat)
+        return ("faiss", idx)
+    return (
+        "sklearn",
+        NearestNeighbors(n_neighbors=1, algorithm="kd_tree").fit(src_feat),
+    )
+
+
+def _query_ann(index_info, query: np.ndarray):
+    """Returns (distance_L2, flat_index) for a single query vector."""
+    kind, idx = index_info
+    q = np.ascontiguousarray(query[None, :], dtype=np.float32)
+    if kind == "faiss":
+        d2, i = idx.search(q, 1)
+        return float(np.sqrt(d2[0, 0])), int(i[0, 0])  # L2 distance
+    d, i = idx.kneighbors(q, return_distance=True)
+    return float(d[0, 0]), int(i[0, 0])
+
+
+def _causal_offsets(size: int):
+    """(dy, dx) offsets for the causal (upper) half of the patch."""
+    pad = size // 2
+    center = size * size // 2
+    offsets = []
+    for dy in range(-pad, pad + 1):
+        for dx in range(-pad, pad + 1):
+            lin = (dy + pad) * size + (dx + pad)
+            if lin >= center:
+                return offsets
+            offsets.append((dy, dx))
+    return offsets
+
+
+_COH_OFFSETS = []
+for _dy in range(-2, 1):
+    for _dx in range(-2, 3):
+        if _dy == 0 and _dx >= 0:
+            continue
+        _COH_OFFSETS.append((_dy, _dx))
 
 
 @dataclass
@@ -180,27 +180,15 @@ class ImageAnalogies:
         self.cfg = config or ImageAnalogyConfig()
 
     def _to_working(self, A, Ap, B):
-        """
-        Converts the input images A, Ap, and B to a working color space (YIQ) if use_luminance is True.
-        """
         if self.cfg.use_luminance:
             A_yiq, Ap_yiq, B_yiq = rgb2yiq(A), rgb2yiq(Ap), rgb2yiq(B)
-            A_l = A_yiq[..., 0:1]
-            Ap_l = Ap_yiq[..., 0:1]
-            B_l = B_yiq[..., 0:1]
+            A_l, Ap_l, B_l = A_yiq[..., 0:1], Ap_yiq[..., 0:1], B_yiq[..., 0:1]
             if self.cfg.remap_luminance:
-                A_l2, Ap_l2 = luminance_remap(A_l, Ap_l, B_l)
-                A_l, Ap_l = A_l2, Ap_l2
-            # Keep the color difference (I, Q) of B' for later use, as it will be reused from B.
-            B_iq = B_yiq[..., 1:3]
-            return A_l, Ap_l, B_l, B_iq
-        else:
-            return A.copy(), Ap.copy(), B.copy(), None
+                A_l, Ap_l = luminance_remap(A_l, Ap_l, B_l)
+            return A_l, Ap_l, B_l, B_yiq[..., 1:3]
+        return A.copy(), Ap.copy(), B.copy(), None
 
     def synthesize(self, A, Ap, B):
-        """
-        Synthesizes the output image B' given input images A, Ap, and B.
-        """
         cfg = self.cfg
         A_w, Ap_w, B_w, B_iq = self._to_working(A, Ap, B)
 
@@ -208,16 +196,12 @@ class ImageAnalogies:
         pyrAp = build_gaussian_pyramid(Ap_w, cfg.levels)
         pyrB = build_gaussian_pyramid(B_w, cfg.levels)
 
-        if cfg.use_laplacian:
-            lapA = build_laplacian_pyramid(pyrA)
-            lapB = build_laplacian_pyramid(pyrB)
-        else:
-            lapA = lapB = None
+        lapA = build_laplacian_pyramid(pyrA) if cfg.use_laplacian else None
+        lapB = build_laplacian_pyramid(pyrB) if cfg.use_laplacian else None
 
         pyrBp = [
             np.zeros_like(pyrB[l][..., : Ap_w.shape[-1]]) for l in range(cfg.levels)
         ]
-
         src_maps = [None] * cfg.levels
 
         for l in range(cfg.levels):
@@ -226,10 +210,8 @@ class ImageAnalogies:
             )
 
         Bp_lum = pyrBp[-1]
-
         if cfg.use_luminance:
-            Bp_yiq = np.concatenate([Bp_lum[..., 0:1], B_iq], axis=-1)
-            Bp_rgb = yiq2rgb(Bp_yiq)
+            Bp_rgb = yiq2rgb(np.concatenate([Bp_lum[..., 0:1], B_iq], axis=-1))
         else:
             Bp_rgb = Bp_lum
         return np.clip(Bp_rgb, 0.0, 1.0)
@@ -238,22 +220,21 @@ class ImageAnalogies:
         cfg = self.cfg
         A_f, Ap_f, B_f = pyrA[l], pyrAp[l], pyrB[l]
         H, W = B_f.shape[:2]
-
+        C = B_f.shape[-1]
+        Ah, Aw = A_f.shape[:2]
         coarse = l > 0
 
-        # Laplacian is undefined at the coarsest level (l == 0).
+        # Laplacian setup
         use_lap = cfg.use_laplacian and coarse
         if use_lap:
             La_f, Lb_f = lapA[l], lapB[l]
-            # Per-level amplitude normalization. The SAME scale must be applied
-            # to both source (A) and target (B) sides, so it is computed from A only.
             lap_w = cfg.lap_weight / (La_f.std() + 1e-8)
         else:
-            La_f, Lb_f, lap_w = None, None, 0.0
+            La_f = Lb_f = None
+            lap_w = 0.0
 
         A_c = pyrA[l - 1] if coarse else None
         Ap_c = pyrAp[l - 1] if coarse else None
-
         src_feat = build_feature_vectors(
             A_f,
             Ap_f,
@@ -265,107 +246,91 @@ class ImageAnalogies:
             fine_lap=La_f,
             lap_weight=lap_w,
         )
-        nn = NearestNeighbors(n_neighbors=1, algorithm="kd_tree").fit(src_feat)
+        ann = _build_ann(src_feat)
+
+        fs, cs = cfg.fine_size, cfg.coarse_size
+        wf = 1.0 / np.sqrt(fs * fs * C)
+
+        # Use 'edge' (=np.clip) to match original _target_feature boundary handling
+        Bf_patches = extract_neighborhoods(B_f, fs, pad_mode="edge") * wf  # (H, W, D1)
+
+        if coarse:
+            wc = 1.0 / np.sqrt(cs * cs * C)
+            Bc_patches = _upsample_index(
+                extract_neighborhoods(pyrB[l - 1], cs, pad_mode="edge") * wc, H, W
+            )  # (H, W, D2)
+            Bpc_patches = _upsample_index(
+                extract_neighborhoods(pyrBp[l - 1], cs, pad_mode="edge") * wc, H, W
+            )  # (H, W, D2)
+
+        if use_lap:
+            Lb_patches = extract_neighborhoods(Lb_f, fs, pad_mode="edge") * wf * lap_w
+
+        causal_ofs = _causal_offsets(fs)  # list of (dy, dx)
+        n_causal = len(causal_ofs)
+        # pre-convert to arrays for fast indexing
+        c_dy = np.array([o[0] for o in causal_ofs], dtype=np.intp)
+        c_dx = np.array([o[1] for o in causal_ofs], dtype=np.intp)
 
         Bp_f = np.zeros((H, W, Ap_f.shape[-1]), dtype=np.float32)
         src_map = np.zeros((H, W, 2), dtype=np.int32)
 
-        Ah, Aw = A_f.shape[:2]
-
-        B_c = pyrB[l - 1] if coarse else None
-        Bp_c = pyrBp[l - 1] if coarse else None
-
         kappa_scale = cfg.kappa * (2.0 ** (l - (cfg.levels - 1)))
+        bp_dim = fs * fs * C  # dimension of causal Bp patch
 
         for y in range(H):
-            for x in range(W):
-                q_feat = self._target_feature(
-                    l, x, y, B_f, Bp_f, B_c, Bp_c, coarse, Lb_f, lap_w
-                )
+            yy_all = np.clip(c_dy + y, 0, H - 1)
 
-                # ANN
-                d_app, idx = nn.kneighbors(q_feat[None, :], return_distance=True)
-                d_app = float(d_app[0, 0])
-                p_app = int(idx[0, 0])
+            for x in range(W):
+                xx_all = np.clip(c_dx + x, 0, W - 1)
+                bp_patch = np.zeros(bp_dim, dtype=np.float32)
+                for i in range(n_causal):
+                    bp_patch[i * C : (i + 1) * C] = Bp_f[yy_all[i], xx_all[i]]
+                bp_patch *= wf
+
+                parts = [Bf_patches[y, x], bp_patch]
+                if coarse:
+                    parts.append(Bc_patches[y, x])
+                    parts.append(Bpc_patches[y, x])
+                if use_lap:
+                    parts.append(Lb_patches[y, x])
+                q_feat = np.concatenate(parts)
+
+                # ANN search
+                d_app, p_app = _query_ann(ann, q_feat)
                 py_app, px_app = divmod(p_app, Aw)
 
-                # Ashikhmin
-                p_coh, d_coh = self._coherence_match(
-                    x, y, src_map, src_feat, q_feat, Aw, Ah, W
-                )
+                # coherence match (Ashikhmin)
+                best_d2 = np.inf
+                best_py = best_px = -1
+                for dy, dx in _COH_OFFSETS:
+                    ry, rx = y + dy, x + dx
+                    if ry < 0 or rx < 0 or rx >= W:
+                        continue
+                    sy, sx = int(src_map[ry, rx, 0]), int(src_map[ry, rx, 1])
+                    cy, cx = sy - dy, sx - dx
+                    if not (0 <= cy < Ah and 0 <= cx < Aw):
+                        continue
+                    diff = src_feat[cy * Aw + cx] - q_feat
+                    d2 = np.dot(diff, diff)  # squared L2 — avoids sqrt
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_py, best_px = cy, cx
 
-                if p_coh is not None and d_coh <= d_app * (1.0 + kappa_scale):
-                    py, px = p_coh
+                # compare using squared distances (avoid sqrt in coherence)
+                # original: d_coh <= d_app * (1+k)  ⇔  d_coh² <= d_app² * (1+k)²
+                d_app2 = d_app * d_app
+                thresh = 1.0 + kappa_scale
+                if best_py >= 0 and best_d2 <= d_app2 * thresh * thresh:
+                    py, px = best_py, best_px
                 else:
                     py, px = py_app, px_app
 
                 Bp_f[y, x] = Ap_f[py, px]
-                src_map[y, x] = (py, px)
+                src_map[y, x, 0] = py
+                src_map[y, x, 1] = px
 
         return Bp_f, src_map
-
-    def _target_feature(
-        self, l, x, y, B_f, Bp_f, B_c, Bp_c, coarse, Lb_f=None, lap_w=0.0
-    ):
-        cfg = self.cfg
-        fs, cs = cfg.fine_size, cfg.coarse_size
-        C = B_f.shape[-1]
-
-        def w(size):
-            return 1.0 / np.sqrt(size * size * C)
-
-        def patch(img, cx, cy, size, causal_cut=False):
-            pad = size // 2
-            H, W, C = img.shape
-            vals = np.zeros(size * size * C, dtype=np.float32)
-            k = 0
-            for dy in range(-pad, pad + 1):
-                for dx in range(-pad, pad + 1):
-                    yy = np.clip(cy + dy, 0, H - 1)
-                    xx = np.clip(cx + dx, 0, W - 1)
-                    if causal_cut:
-                        if (dy > 0) or (dy == 0 and dx >= 0):
-                            k += C
-                            continue
-                    vals[k : k + C] = img[yy, xx]
-                    k += C
-            return vals
-
-        parts = [patch(B_f, x, y, fs) * w(fs)]
-        parts.append(patch(Bp_f, x, y, fs, causal_cut=True) * w(fs))
-        if coarse:
-            cx, cy = x // 2, y // 2
-            parts.append(patch(B_c, cx, cy, cs) * w(cs))
-            parts.append(patch(Bp_c, cx, cy, cs) * w(cs))
-        if Lb_f is not None:
-            parts.append(patch(Lb_f, x, y, fs) * w(fs) * lap_w)
-        return np.concatenate(parts)
-
-    def _coherence_match(self, x, y, src_map, src_feat, q_feat, Aw, Ah, W):
-        """
-        Ashikhmin's coherence match. For each pixel (x, y) in B, we look at its neighbors (x + dx, y + dy) in Bp that have already been synthesized. For each neighbor, we find the corresponding source pixel (sx, sy) in A and Ap using src_map. We then compute the candidate source pixel (cx, cy) for the current pixel (x, y) as:
-        p_coh = s(r) + (q - r)
-        """
-        best_d = np.inf
-        best_p = None
-        for dy in range(-2, 1):
-            for dx in range(-2, 3):
-                if dy == 0 and dx >= 0:
-                    continue
-                ry, rx = y + dy, x + dx
-                if ry < 0 or rx < 0 or rx >= W:
-                    continue
-                sy, sx = src_map[ry, rx]
-                cand_y = sy - dy
-                cand_x = sx - dx
-                if not (0 <= cand_y < Ah and 0 <= cand_x < Aw):
-                    continue
-                cand_idx = cand_y * Aw + cand_x
-                d = np.linalg.norm(src_feat[cand_idx] - q_feat)
-                if d < best_d:
-                    best_d = d
-                    best_p = (cand_y, cand_x)
-        return best_p, best_d
 
 
 if __name__ == "__main__":
