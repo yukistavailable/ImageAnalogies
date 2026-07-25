@@ -2,7 +2,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from skimage.color import rgb2yiq, yiq2rgb
-from skimage.transform import pyramid_gaussian
+from skimage.transform import pyramid_gaussian, resize
 from sklearn.neighbors import NearestNeighbors
 
 
@@ -13,6 +13,25 @@ def build_gaussian_pyramid(image: np.ndarray, levels: int) -> list[np.ndarray]:
     # See https://scikit-image.org/docs/0.25.x/auto_examples/transform/plot_pyramid.html for details of pyramid_gaussian.
     pyr = pyr[::-1]
     return [np.atleast_3d(p).astype(np.float32) for p in pyr]
+
+
+def build_laplacian_pyramid(pyr: list[np.ndarray]) -> list[np.ndarray]:
+    """
+    Builds a Laplacian pyramid from a Gaussian pyramid (ordered coarse -> fine,
+    matching the output of build_gaussian_pyramid).
+
+    L[l] = G[l] - upsample(G[l-1]) for l >= 1.
+    L[0] (the coarsest level) is set to zeros: no coarser level exists to
+    subtract, and using G[0] itself would just duplicate the Gaussian feature.
+    """
+    lap = [np.zeros_like(pyr[0])]
+    for l in range(1, len(pyr)):
+        h, w, c = pyr[l].shape
+        up = resize(pyr[l - 1], (h, w, c), order=1, anti_aliasing=False).astype(
+            np.float32
+        )
+        lap.append(pyr[l] - up)
+    return lap
 
 
 def luminance_remap(
@@ -81,9 +100,15 @@ def build_feature_vectors(
     fine_size: int = 5,
     coarse_size: int = 3,
     casual_filtered: bool = False,
+    fine_lap: np.ndarray | None = None,
+    lap_weight: float = 0.0,
 ):
     """
     Concatenates fine A, fine Ap, coarse A, and coarse Ap neighborhoods into a single feature vector for each pixel, corresponding to F(p) in the paper.
+
+    If fine_lap is given, its neighborhoods (Laplacian pyramid coefficients of
+    the unfiltered image at the current level) are appended with weight
+    lap_weight. The same lap_weight MUST be used on the target side.
     """
 
     def w(size, C):
@@ -107,6 +132,11 @@ def build_feature_vectors(
         if coarse_filtered is not None:
             cf = extract_neighborhoods(coarse_filtered, coarse_size) * w(coarse_size, C)
             parts.append(_upsample_index(cf, H, W))
+
+    if fine_lap is not None:
+        parts.append(
+            extract_neighborhoods(fine_lap, fine_size) * w(fine_size, C) * lap_weight
+        )
 
     feat = np.concatenate(parts, axis=-1)
     return feat.reshape(
@@ -139,6 +169,10 @@ class ImageAnalogyConfig:
     kappa: float = 5.0
     use_luminance: bool = True
     remap_luminance: bool = True
+    use_laplacian: bool = False
+    lap_weight: float = (
+        1.0  # relative weight of the Laplacian term after per-level std normalization
+    )
 
 
 class ImageAnalogies:
@@ -174,6 +208,12 @@ class ImageAnalogies:
         pyrAp = build_gaussian_pyramid(Ap_w, cfg.levels)
         pyrB = build_gaussian_pyramid(B_w, cfg.levels)
 
+        if cfg.use_laplacian:
+            lapA = build_laplacian_pyramid(pyrA)
+            lapB = build_laplacian_pyramid(pyrB)
+        else:
+            lapA = lapB = None
+
         pyrBp = [
             np.zeros_like(pyrB[l][..., : Ap_w.shape[-1]]) for l in range(cfg.levels)
         ]
@@ -182,7 +222,7 @@ class ImageAnalogies:
 
         for l in range(cfg.levels):
             pyrBp[l], src_maps[l] = self._synthesize_level(
-                l, pyrA, pyrAp, pyrB, pyrBp, src_maps
+                l, pyrA, pyrAp, pyrB, pyrBp, src_maps, lapA, lapB
             )
 
         Bp_lum = pyrBp[-1]
@@ -194,17 +234,36 @@ class ImageAnalogies:
             Bp_rgb = Bp_lum
         return np.clip(Bp_rgb, 0.0, 1.0)
 
-    def _synthesize_level(self, l, pyrA, pyrAp, pyrB, pyrBp, src_maps):
+    def _synthesize_level(self, l, pyrA, pyrAp, pyrB, pyrBp, src_maps, lapA, lapB):
         cfg = self.cfg
         A_f, Ap_f, B_f = pyrA[l], pyrAp[l], pyrB[l]
         H, W = B_f.shape[:2]
 
         coarse = l > 0
+
+        # Laplacian is undefined at the coarsest level (l == 0).
+        use_lap = cfg.use_laplacian and coarse
+        if use_lap:
+            La_f, Lb_f = lapA[l], lapB[l]
+            # Per-level amplitude normalization. The SAME scale must be applied
+            # to both source (A) and target (B) sides, so it is computed from A only.
+            lap_w = cfg.lap_weight / (La_f.std() + 1e-8)
+        else:
+            La_f, Lb_f, lap_w = None, None, 0.0
+
         A_c = pyrA[l - 1] if coarse else None
         Ap_c = pyrAp[l - 1] if coarse else None
 
         src_feat = build_feature_vectors(
-            A_f, Ap_f, A_c, Ap_c, cfg.fine_size, cfg.coarse_size, casual_filtered=True
+            A_f,
+            Ap_f,
+            A_c,
+            Ap_c,
+            cfg.fine_size,
+            cfg.coarse_size,
+            casual_filtered=True,
+            fine_lap=La_f,
+            lap_weight=lap_w,
         )
         nn = NearestNeighbors(n_neighbors=1, algorithm="kd_tree").fit(src_feat)
 
@@ -220,7 +279,9 @@ class ImageAnalogies:
 
         for y in range(H):
             for x in range(W):
-                q_feat = self._target_feature(l, x, y, B_f, Bp_f, B_c, Bp_c, coarse)
+                q_feat = self._target_feature(
+                    l, x, y, B_f, Bp_f, B_c, Bp_c, coarse, Lb_f, lap_w
+                )
 
                 # ANN
                 d_app, idx = nn.kneighbors(q_feat[None, :], return_distance=True)
@@ -243,7 +304,9 @@ class ImageAnalogies:
 
         return Bp_f, src_map
 
-    def _target_feature(self, l, x, y, B_f, Bp_f, B_c, Bp_c, coarse):
+    def _target_feature(
+        self, l, x, y, B_f, Bp_f, B_c, Bp_c, coarse, Lb_f=None, lap_w=0.0
+    ):
         cfg = self.cfg
         fs, cs = cfg.fine_size, cfg.coarse_size
         C = B_f.shape[-1]
@@ -274,6 +337,8 @@ class ImageAnalogies:
             cx, cy = x // 2, y // 2
             parts.append(patch(B_c, cx, cy, cs) * w(cs))
             parts.append(patch(Bp_c, cx, cy, cs) * w(cs))
+        if Lb_f is not None:
+            parts.append(patch(Lb_f, x, y, fs) * w(fs) * lap_w)
         return np.concatenate(parts)
 
     def _coherence_match(self, x, y, src_map, src_feat, q_feat, Aw, Ah, W):
